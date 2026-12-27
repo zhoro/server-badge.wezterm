@@ -12,7 +12,7 @@ It recognizes WezTerm SSH domains, a plain `ssh` or `mosh` started by hand, IP a
 local wezterm = require("wezterm")
 local config = wezterm.config_builder()
 
-local servers = wezterm.plugin.require("https://github.com/OWNER/server-badge.wezterm")
+local servers = wezterm.plugin.require("https://github.com/zhoro/server-badge.wezterm")
 servers.apply_to_config(config)
 
 return config
