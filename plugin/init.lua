@@ -19,8 +19,10 @@ local options = {
     badge = true,                                    -- left status: server name on a solid color
     tabs = true,                                     -- tab titles
     window_title = true,
+    tunnels = true,                                  -- mark ssh tunnels: ports in the badge, an icon in tabs
     server_icon = wezterm.nerdfonts.md_server,
     local_icon = wezterm.nerdfonts.md_laptop,
+    tunnel_icon = wezterm.nerdfonts.md_swap_horizontal,
     text_on_color = "#212121",                       -- text on top of a server color
     local_color = "#7a7a7a",                         -- local badge
     local_tab_color = "#f8f8f2",
@@ -61,20 +63,34 @@ local function split_words(text)
     return words
 end
 
+--- Listening port of a tunnel: 8080:web:80, 127.0.0.1:8080:web:80, [::1]:8080:web:80, 1080.
+--- Returns nil for Unix sockets.
+local function tunnel_port(spec)
+    spec = spec:gsub("%b[]", "*") -- an IPv6 address has colons of its own
+    return spec:match("^(%d+)$") or spec:match("^(%d+):")
+        or spec:match("^[^:]*:(%d+)$") or spec:match("^[^:]*:(%d+):")
+end
+
 --- Parses a command: ssh -p 2222 -l andy 10.0.0.5
 --- Returns the host, the user (if given) and details for opening the same session again:
 ---   program   "ssh" or "mosh"
 ---   port      the value of -p
 ---   plain     true if the command sets nothing except the host, user and port
 ---   command   the command without tunnels (their ports are taken) and without the remote command
+---   tunnels   { { type = "L", port = "8080" } }; types as in ssh: L local, R remote, D dynamic (SOCKS)
+---   no_shell  true for ssh -N, which only keeps the tunnels open
 local function parse_ssh(args)
     local program = (args[1] or ""):match("[^/\\]*$"):gsub("%.exe$", "")
     if program ~= "ssh" and program ~= "mosh" then return end
 
     local host, user
-    local session = { program = program, plain = program == "ssh", command = { args[1] } }
+    local session = { program = program, plain = program == "ssh", command = { args[1] }, tunnels = {} }
     local function keep(...)
         for _, arg in ipairs({ ... }) do table.insert(session.command, arg) end
+    end
+    local function add_tunnel(kind, spec)
+        local port = kind ~= "W" and spec and tunnel_port(spec) -- -W is a pipe for ProxyCommand
+        if port then table.insert(session.tunnels, { type = kind, port = port }) end
     end
 
     local i = 2
@@ -92,19 +108,25 @@ local function parse_ssh(args)
         else
             -- Flags, then possibly an option whose value is the next argument: -4p 22
             local flags, option = arg:match("^%-([46AaCfGgKkMNnqsTtVvXxYy]*)([BbcDEeFIiJLlmOoPpQRSWw]?)$")
+            local glued
+            if not flags then -- a tunnel may be glued to its option: -NL8080:web:80
+                flags, option, glued = arg:match("^%-([46AaCfGgKkMNnqsTtVvXxYy]*)([DLRW])(.+)$")
+            end
             if flags then
-                if option ~= "" then value = args[i + 1] end
+                if option ~= "" and not glued then value = args[i + 1] end
+                if option:find("[DLRW]") then add_tunnel(option, glued or value) end
                 if option == "l" then
                     user = user or value
                 elseif option == "p" then
                     session.port = value
                 end
+                if flags:find("N") then session.no_shell = true end
                 flags = flags:gsub("[fNnT]", "") -- background and no-shell modes
                 local kept_option = option:gsub("[DLRW]", "")
                 if flags ~= "" or not ("lp"):find(kept_option, 1, true) then session.plain = false end
                 if flags .. kept_option ~= "" then keep("-" .. flags .. kept_option) end
                 if kept_option ~= "" then keep(value) end
-            elseif not arg:find("^%-[DLRW]") then -- a value glued to its option (-p2222) or a mosh option
+            else -- another value glued to its option (-p2222) or a mosh option
                 session.plain = false
                 keep(arg)
             end
@@ -174,7 +196,8 @@ local function foreground_process(pane)
 end
 
 --- Detects the server a pane is working on. Accepts a Pane or the PaneInformation passed to
---- title handlers. Returns { name, label, color, is_root }, or nil for the local machine.
+--- title handlers. Returns { name, label, color, is_root, tunnels, no_shell }, or nil for the local
+--- machine.
 function M.detect(pane)
     if type(pane.pane_id) == "number" then
         pane = wezterm.mux.get_pane(pane.pane_id)
@@ -186,9 +209,9 @@ function M.detect(pane)
     local process, process_args = foreground_process(pane)
 
     -- 1) a running ssh, 2) an ssh command reported by shell integration, 3) a WezTerm SSH domain
-    local host, user = parse_ssh(process_args)
+    local host, user, session = parse_ssh(process_args)
     if not host then
-        host, user = parse_ssh(split_words(vars.WEZTERM_PROG))
+        host, user, session = parse_ssh(split_words(vars.WEZTERM_PROG))
     end
     host = host
         or state["server_badge_name_" .. pane:pane_id() .. "_" .. (vars.WEZTERM_HOST or "")] -- hop between servers
@@ -204,13 +227,15 @@ function M.detect(pane)
 
     local name = address_to_server[host] or host
     user = user or ssh_hosts[name] and ssh_hosts[name].user
-    if title_user == "root" or user == "root" then
-        return {
-            name = name, label = "root@" .. name, is_root = true,
-            color = named_colors[options.root_color] or options.root_color,
-        }
-    end
-    return { name = name, label = name, is_root = false, color = M.color(name) }
+    local is_root = title_user == "root" or user == "root"
+    return {
+        name = name,
+        label = is_root and "root@" .. name or name,
+        is_root = is_root,
+        color = is_root and (named_colors[options.root_color] or options.root_color) or M.color(name),
+        tunnels = session and session.tunnels or {},
+        no_shell = session ~= nil and session.no_shell == true,
+    }
 end
 
 -- ------------------------------------------------------------------------------
@@ -277,7 +302,7 @@ local function same_server(pane)
     return here(command)
 end
 
---- Panes working on servers, by server name. The current window takes priority.
+--- Panes with a shell on a server, by server name. The current window takes priority.
 local function open_servers(window)
     local found = {}
     for _, mux_window in ipairs(wezterm.mux.all_windows()) do
@@ -285,7 +310,7 @@ local function open_servers(window)
         for _, tab in ipairs(mux_window:tabs()) do
             for _, pane in ipairs(tab:panes()) do
                 local server = M.detect(pane)
-                if server and (is_current or not found[server.name]) then
+                if server and not server.no_shell and (is_current or not found[server.name]) then
                     found[server.name] = { pane = pane, window = mux_window, is_current = is_current }
                 end
             end
@@ -386,12 +411,25 @@ local function pane_title(info)
         :gsub("%.exe$", ""))
 end
 
+--- Tunnel mark with a leading space, or "" without tunnels: " ⇄ L8080 D1080", at most 3 ports.
+local function tunnel_mark(server, with_ports)
+    if not options.tunnels or not server or #server.tunnels == 0 then return "" end
+    local mark = " " .. options.tunnel_icon
+    if not with_ports then return mark end
+    for i, tunnel in ipairs(server.tunnels) do
+        if i > 3 then return mark .. " +" .. #server.tunnels - 3 end
+        mark = mark .. " " .. tunnel.type .. tunnel.port
+    end
+    return mark
+end
+
 local function format_tab(tab, _, _, _, hover, max_width)
     local server = M.detect(tab.active_pane)
     local title = tab.tab_title ~= "" and tab.tab_title or pane_title(tab.active_pane)
     if server and not (tab.is_active and options.badge) then
         -- With the badge on, it already names the active tab's server
-        title = options.server_icon .. " " .. server.label .. (tab.tab_title ~= "" and " " .. tab.tab_title or "")
+        title = options.server_icon .. " " .. server.label .. tunnel_mark(server)
+            .. (tab.tab_title ~= "" and " " .. tab.tab_title or "")
     end
     title = wezterm.truncate_right((tab.tab_index + 1) .. " " .. title, max_width - 2)
 
@@ -423,7 +461,7 @@ local function update_badge(window, pane)
         { Background = { Color = server and server.color or "transparent" } },
         { Foreground = { Color = server and options.text_on_color or options.local_color } },
         { Attribute = { Intensity = server and "Bold" or "Normal" } },
-        { Text = " " .. icon .. " " .. (server and server.label or local_host) .. " " },
+        { Text = " " .. icon .. " " .. (server and server.label or local_host) .. tunnel_mark(server, true) .. " " },
         "ResetAttributes",
         { Text = " " },
     }))

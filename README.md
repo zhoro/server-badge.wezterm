@@ -49,12 +49,19 @@ Color names: `red`, `green`, `yellow`, `orange`, `purple`, `cyan`, `pink`, `blue
 | `badge` | `true` | Server name in the left status |
 | `tabs` | `true` | Tab titles |
 | `window_title` | `true` | Window title |
+| `tunnels` | `true` | Mark `ssh` tunnels |
 | `test_words` | `{ "dev", "test", "stage", "staging" }` | Words that mark a test server |
 | `test_color`, `root_color` | `"green"`, `"red"` | Colors for test servers and `root` |
 
 The remaining options (icons and local tab colors) are listed at the top of [plugin/init.lua](plugin/init.lua).
 
 WezTerm uses only the first `format-tab-title` handler. If your config or another plugin already sets one, turn off `tabs` here and use `detect` instead.
+
+## Tunnels
+
+If `ssh` was started with `-L`, `-R` or `-D`, the badge shows the listening ports: `acme-web ⇄ L8080 D1080`. The letters are the `ssh` options: `L` local, `R` remote, `D` SOCKS proxy. Background tabs show only the icon, so you can see that closing the tab would cut the tunnel.
+
+The mark comes from the command line. It does not check that the port was opened, and it does not include `LocalForward` and similar lines from `~/.ssh/config` or an `ssh -f` that went to the background.
 
 ## Key bindings
 
@@ -79,7 +86,7 @@ If your `ssh` command matches a host in `~/.ssh/config`, the new session uses We
 
 ## Use it in your own status bar
 
-`servers.detect(pane)` returns `{ name, label, color, is_root }`, or `nil` on the local machine:
+`servers.detect(pane)` returns `{ name, label, color, is_root, tunnels, no_shell }`, or `nil` on the local machine:
 
 ```lua
 servers.apply_to_config(config, { badge = false })
