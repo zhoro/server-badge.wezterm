@@ -125,6 +125,23 @@ function M.color(name)
     return resolve(options.group_colors[hash % #options.group_colors + 1])
 end
 
+-- On Windows every process query scans all processes in the system, and detect() runs for each tab
+-- on each tab bar update. Asking once a second per pane is enough; titles and user vars stay live.
+local processes = {}
+
+--- Name of the foreground process and, for ssh, its arguments.
+local function foreground_process(pane)
+    local id, now = pane:pane_id(), os.time()
+    local cached = processes[id]
+    if not cached or cached.time ~= now then
+        local name = pane:get_foreground_process_name() -- not available in the multiplexer
+        local info = name and name:find("ssh") and pane:get_foreground_process_info()
+        cached = { time = now, name = name, args = info and info.argv or {} }
+        processes[id] = cached
+    end
+    return cached.name, cached.args
+end
+
 --- Detects the server a pane is working on. Accepts a Pane or the PaneInformation passed to
 --- title handlers. Returns { name, label, color, is_root }, or nil for the local machine.
 function M.detect(pane)
@@ -135,14 +152,10 @@ function M.detect(pane)
 
     local vars = pane:get_user_vars() or {} -- sent by shell integration (wezterm.sh)
     local title_user, title_host = (pane:get_title() or ""):match("^([%w._-]+)@([%w._-]+):")
-    local process = pane:get_foreground_process_name() -- not available in the multiplexer
-    local host, user
+    local process, process_args = foreground_process(pane)
 
     -- 1) a running ssh, 2) an ssh command reported by shell integration, 3) a WezTerm SSH domain
-    if process and process:find("ssh") then
-        local info = pane:get_foreground_process_info()
-        host, user = parse_ssh(info and info.argv or {})
-    end
+    local host, user = parse_ssh(process_args)
     if not host then
         host, user = parse_ssh(split_words(vars.WEZTERM_PROG))
     end
