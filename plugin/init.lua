@@ -1,6 +1,7 @@
 -- server-badge.wezterm: shows which server each WezTerm tab is working on.
 
 local wezterm = require("wezterm")
+local act = wezterm.action
 
 local M = {}
 
@@ -60,27 +61,57 @@ local function split_words(text)
     return words
 end
 
---- Extracts the host and user from a command: ssh -p 2222 -l andy 10.0.0.5
+--- Parses a command: ssh -p 2222 -l andy 10.0.0.5
+--- Returns the host, the user (if given) and details for opening the same session again:
+---   program   "ssh" or "mosh"
+---   port      the value of -p
+---   plain     true if the command sets nothing except the host, user and port
+---   command   the command without tunnels (their ports are taken) and without the remote command
 local function parse_ssh(args)
     local program = (args[1] or ""):match("[^/\\]*$"):gsub("%.exe$", "")
     if program ~= "ssh" and program ~= "mosh" then return end
 
-    local user
+    local host, user
+    local session = { program = program, plain = program == "ssh", command = { args[1] } }
+    local function keep(...)
+        for _, arg in ipairs({ ... }) do table.insert(session.command, arg) end
+    end
+
     local i = 2
     while args[i] do
-        local arg = args[i]
-        if arg:sub(1, 1) ~= "-" then
+        local arg, value = args[i], nil
+        if arg:sub(1, 1) ~= "-" or (host and arg == "--") then
+            if host then break end -- options may follow the host; anything else is the remote command
+            keep(arg)
             if arg:find("^ssh://") then
+                session.plain = false
                 arg = arg:gsub("^ssh://", ""):gsub("[:/].*$", "")
             end
-            local login, host = arg:match("^(.+)@(.+)$")
-            return host or arg, login or user
+            local login, address = arg:match("^(.+)@(.+)$")
+            host, user = address or arg, login or user
+        else
+            -- Flags, then possibly an option whose value is the next argument: -4p 22
+            local flags, option = arg:match("^%-([46AaCfGgKkMNnqsTtVvXxYy]*)([BbcDEeFIiJLlmOoPpQRSWw]?)$")
+            if flags then
+                if option ~= "" then value = args[i + 1] end
+                if option == "l" then
+                    user = user or value
+                elseif option == "p" then
+                    session.port = value
+                end
+                flags = flags:gsub("[fNnT]", "") -- background and no-shell modes
+                local kept_option = option:gsub("[DLRW]", "")
+                if flags ~= "" or not ("lp"):find(kept_option, 1, true) then session.plain = false end
+                if flags .. kept_option ~= "" then keep("-" .. flags .. kept_option) end
+                if kept_option ~= "" then keep(value) end
+            elseif not arg:find("^%-[DLRW]") then -- a value glued to its option (-p2222) or a mosh option
+                session.plain = false
+                keep(arg)
+            end
         end
-        -- Options whose value is the next argument (also after flags: -4p 22)
-        local option = arg:match("^%-[46AaCfGgKkMNnqsTtVvXxYy]*([BbcDEeFIiJLlmOoPpQRSWw])$")
-        if option == "l" then user = args[i + 1] end
-        i = i + (option and 2 or 1)
+        i = i + (value and 2 or 1)
     end
+    if host then return host, user, session end
 end
 
 -- A server with shell integration reports its own hostname ("vm-0142"). To show the familiar
@@ -180,6 +211,168 @@ function M.detect(pane)
         }
     end
     return { name = name, label = name, is_root = false, color = M.color(name) }
+end
+
+-- ------------------------------------------------------------------------------
+-- Actions
+-- ------------------------------------------------------------------------------
+
+--- The WezTerm domain of a host from ~/.ssh/config. Its tabs share one connection, so the second
+--- and later ones open without logging in again.
+local function ssh_domain(name)
+    local domain = "SSH:" .. name
+    if wezterm.mux.get_domain(domain) then return { DomainName = domain } end
+end
+
+--- True if an ssh command leads to the same place as the entry `name` in ~/.ssh/config.
+local function matches_config(name, host, user, session)
+    local ssh = ssh_hosts[name]
+    if not ssh or not session.plain then return false end
+    if host == name then -- what the command leaves out comes from the config
+        return (user or ssh.user) == ssh.user and (session.port or ssh.port) == ssh.port
+    end
+    return user == ssh.user and (session.port or "22") == (ssh.port or "22")
+end
+
+--- Rebuilds a command reported by the shell from its host, user and port. Whatever runs in the pane,
+--- a remote server included, can report any text, so its options (-o ProxyCommand=...) are never run.
+local function safe_command(host, user, session)
+    if not host:find("^%w[%w._:-]*$") or (user and not user:find("^[%w_][%w._-]*$")) then return end
+    local command = { session.program }
+    if session.program == "ssh" and session.port and session.port:find("^%d+$") then
+        table.insert(command, "-p")
+        table.insert(command, session.port)
+    end
+    table.insert(command, user and user .. "@" .. host or host)
+    return command
+end
+
+--- SpawnCommand for one more session where the pane is working: the same server, or the same domain
+--- if that is the local machine.
+local function same_server(pane)
+    local function here(args) return { domain = "CurrentPaneDomain", args = args } end
+
+    local server = M.detect(pane)
+    local domain = pane:get_domain_name()
+    if not server or domain:match("^SSH%u*:(.+)") == server.name then return here() end
+
+    local _, process_args = foreground_process(pane)
+    local host, user, session = parse_ssh(process_args)
+    local command = session and session.command
+    if not host then
+        host, user, session = parse_ssh(split_words((pane:get_user_vars() or {}).WEZTERM_PROG))
+        command = host and safe_command(host, user, session)
+    end
+
+    if not host then -- only the name is known
+        if not ssh_hosts[server.name] then return here() end
+        command = { "ssh", server.name }
+    end
+    -- Only a local pane can share a tab with an SSH domain. Elsewhere (multiplexer, WSL, a hop from
+    -- another server) the command runs where the first one did.
+    if domain == "local" and (not host or matches_config(server.name, host, user, session)) then
+        local target = ssh_domain(server.name)
+        if target then return { domain = target } end
+    end
+    return here(command)
+end
+
+--- Panes working on servers, by server name. The current window takes priority.
+local function open_servers(window)
+    local found = {}
+    for _, mux_window in ipairs(wezterm.mux.all_windows()) do
+        local is_current = mux_window:window_id() == window:window_id()
+        for _, tab in ipairs(mux_window:tabs()) do
+            for _, pane in ipairs(tab:panes()) do
+                local server = M.detect(pane)
+                if server and (is_current or not found[server.name]) then
+                    found[server.name] = { pane = pane, window = mux_window, is_current = is_current }
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function go_to(target)
+    target.pane:activate()
+    if target.is_current then return end
+    local workspace = target.window:get_workspace()
+    if workspace ~= wezterm.mux.get_active_workspace() then
+        wezterm.mux.set_active_workspace(workspace)
+    end
+    local ok, gui_window = pcall(function() return target.window:gui_window() end)
+    if ok and gui_window then gui_window:focus() end
+end
+
+--- Menu entries: open servers first, then by name.
+local function server_choices(open)
+    local names, width = {}, 0
+    for name in pairs(ssh_hosts) do
+        table.insert(names, name)
+        width = math.max(width, wezterm.column_width(name))
+    end
+    table.sort(names, function(a, b)
+        if (open[a] ~= nil) ~= (open[b] ~= nil) then return open[a] ~= nil end
+        return a < b
+    end)
+
+    local choices = {}
+    for _, name in ipairs(names) do
+        local ssh = ssh_hosts[name]
+        local address = (ssh.user and ssh.user .. "@" or "") .. (ssh.hostname or name)
+        if ssh.port and ssh.port ~= "22" then address = address .. ":" .. ssh.port end
+        table.insert(choices, {
+            id = name,
+            label = wezterm.format({
+                { Text = open[name] and "● " or "  " },
+                { Foreground = { Color = M.color(name) } },
+                { Text = options.server_icon .. " " .. wezterm.pad_right(name, width) },
+                "ResetAttributes",
+                { Text = "  " .. address },
+            }),
+        })
+    end
+    return choices
+end
+
+--- Action: a new tab on the server the current pane is working on.
+function M.spawn_tab()
+    return wezterm.action_callback(function(window, pane)
+        window:perform_action(act.SpawnCommandInNewTab(same_server(pane)), pane)
+    end)
+end
+
+--- Action: splits the pane and stays on the same server. Direction: "Right", "Down", "Left" or "Up".
+function M.split(direction)
+    return wezterm.action_callback(function(window, pane)
+        window:perform_action(act.SplitPane({ direction = direction, command = same_server(pane) }), pane)
+    end)
+end
+
+--- Action: a menu of the hosts in ~/.ssh/config. Goes to the server's open tab or connects in a new one.
+function M.pick()
+    return wezterm.action_callback(function(window, pane)
+        if not next(ssh_hosts) then
+            return window:toast_notification("WezTerm", "No hosts found in ~/.ssh/config", nil, 4000)
+        end
+        window:perform_action(act.InputSelector({
+            title = "Servers",
+            fuzzy = true,
+            fuzzy_description = "Server (● is open, Esc to cancel): ",
+            choices = server_choices(open_servers(window)),
+            action = wezterm.action_callback(function(win, current_pane, name)
+                if not name then return end
+                local target = open_servers(win)[name]
+                if target then return go_to(target) end
+                local domain = ssh_domain(name)
+                win:perform_action(act.SpawnCommandInNewTab({
+                    domain = domain or "DefaultDomain",
+                    args = not domain and { "ssh", name } or nil,
+                }), current_pane)
+            end),
+        }), pane)
+    end)
 end
 
 -- ------------------------------------------------------------------------------

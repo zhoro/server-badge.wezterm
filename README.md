@@ -56,6 +56,27 @@ The remaining options (icons and local tab colors) are listed at the top of [plu
 
 WezTerm uses only the first `format-tab-title` handler. If your config or another plugin already sets one, turn off `tabs` here and use `detect` instead.
 
+## Key bindings
+
+The plugin does not bind any keys. Add the actions you want:
+
+```lua
+local servers = wezterm.plugin.require("https://github.com/zhoro/server-badge.wezterm")
+
+config.keys = {
+    { key = "o",  mods = "ALT",      action = servers.pick() },
+    { key = "t",  mods = "CTRL|ALT", action = servers.spawn_tab() },
+    { key = "\\", mods = "CTRL|ALT", action = servers.split("Right") },
+    { key = "-",  mods = "CTRL|ALT", action = servers.split("Down") },
+}
+```
+
+- `servers.pick()`: a searchable menu of the hosts in `~/.ssh/config`. Goes to the server's tab if it is already open (marked `●`), otherwise connects in a new one.
+- `servers.spawn_tab()`: a new tab on the server you are working on, even if you connected with a plain `ssh`. On the local machine it opens a local tab.
+- `servers.split(direction)`: the same for a new pane. Direction: `"Right"`, `"Down"`, `"Left"` or `"Up"`.
+
+If your `ssh` command matches a host in `~/.ssh/config`, the new session uses WezTerm's `SSH:<host>` domain, whose tabs share one connection. Otherwise the plugin repeats your command, without its tunnels and remote command. In a multiplexer or WSL the command is known only from shell integration, so just the host, user and port are repeated, never other options: a remote server could fake them.
+
 ## Use it in your own status bar
 
 `servers.detect(pane)` returns `{ name, label, color, is_root }`, or `nil` on the local machine:
